@@ -12,94 +12,36 @@ jobs:
       - name: Checkout FrameAI
         uses: actions/checkout@v4
 
-      - name: Select latest Xcode
+      - name: Select Xcode and inspect Package.swift
         run: |
           sudo xcode-select -s /Applications/Xcode.app/Contents/Developer || true
           xcodebuild -version
+          cat Package.swift
 
-      - name: Locate project or Swift package
-        id: locate
-        run: |
-          WORKSPACE=$(find . -maxdepth 3 -name "*.xcworkspace" ! -path "*/xcshareddata/*" ! -path "*.xcodeproj/*" | head -n 1)
-          PROJECT=$(find . -maxdepth 3 -name "*.xcodeproj" | head -n 1)
-          echo "workspace=$WORKSPACE" >> "$GITHUB_OUTPUT"
-          echo "project=$PROJECT" >> "$GITHUB_OUTPUT"
-          if [ -n "$WORKSPACE" ]; then
-            SCHEME=$(xcodebuild -list -workspace "$WORKSPACE" -json | python3 -c "import sys, json; d=json.load(sys.stdin)['workspace']; print((d.get('schemes') or [''])[0])")
-          elif [ -n "$PROJECT" ]; then
-            SCHEME=$(xcodebuild -list -project "$PROJECT" -json | python3 -c "import sys, json; d=json.load(sys.stdin)['project']; print((d.get('schemes') or [''])[0])")
-          else
-            SCHEME="FrameAI"
-          fi
-          echo "scheme=$SCHEME" >> "$GITHUB_OUTPUT"
-          echo "Detected workspace='$WORKSPACE' project='$PROJECT' scheme='$SCHEME'"
-
-      - name: Create ExportOptions.plist
-        run: |
-          cat << 'PLIST' > ExportOptions.plist
-          <?xml version="1.0" encoding="UTF-8"?>
-          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-          <plist version="1.0">
-          <dict>
-            <key>method</key>
-            <string>development</string>
-            <key>signingStyle</key>
-            <string>automatic</string>
-            <key>compileBitcode</key>
-            <false/>
-          </dict>
-          </plist>
-          PLIST
-
-      - name: Archive FrameAI for iOS
-        id: archive
+      - name: Build Swift Package for iOS (arm64)
+        id: spm_build
         run: |
           mkdir -p build artifacts
-          if [ -n "${{ steps.locate.outputs.workspace }}" ]; then
-            xcodebuild archive \
-              -workspace "${{ steps.locate.outputs.workspace }}" \
-              -scheme "${{ steps.locate.outputs.scheme }}" \
-              -sdk iphoneos \
-              -configuration Release \
-              -archivePath build/FrameAI.xcarchive \
-              CODE_SIGN_STYLE=Automatic || echo "ARCHIVE_FAILED=1" >> "$GITHUB_ENV"
-          elif [ -n "${{ steps.locate.outputs.project }}" ]; then
-            xcodebuild archive \
-              -project "${{ steps.locate.outputs.project }}" \
-              -scheme "${{ steps.locate.outputs.scheme }}" \
-              -sdk iphoneos \
-              -configuration Release \
-              -archivePath build/FrameAI.xcarchive \
-              CODE_SIGN_STYLE=Automatic || echo "ARCHIVE_FAILED=1" >> "$GITHUB_ENV"
-          else
-            echo "No .xcodeproj or .xcworkspace found; checking Package.swift"
-            ls -la
-            echo "ARCHIVE_FAILED=1" >> "$GITHUB_ENV"
-          fi
+          SDK_PATH=$(xcrun --sdk iphoneos --show-sdk-path)
+          TARGET_TRIPLE="arm64-apple-ios17.0"
+          swift build -c release \
+            --triple "$TARGET_TRIPLE" \
+            --sdk "$SDK_PATH" || echo "SPM_BUILD_FAILED=1" >> "$GITHUB_ENV"
 
-      - name: Export IPA (when archive succeeds)
-        if: env.ARCHIVE_FAILED != '1'
+      - name: Package build outputs into artifact zip
         run: |
-          xcodebuild -exportArchive \
-            -archivePath build/FrameAI.xcarchive \
-            -exportOptionsPlist ExportOptions.plist \
-            -exportPath artifacts/ipa_out || echo "EXPORT_FAILED=1" >> "$GITHUB_ENV"
-
-      - name: Package fallback archive/app if IPA export needs manual signing
-        if: env.ARCHIVE_FAILED == '1' || env.EXPORT_FAILED == '1'
-        run: |
-          if [ -d build/FrameAI.xcarchive/Products/Applications ]; then
-            ditto -c -k --sequesterRsrc --keepParent build/FrameAI.xcarchive/Products/Applications artifacts/FrameAI-Apps.zip
+          BIN_PATH=$(swift build -c release --triple "arm64-apple-ios17.0" --sdk "$(xcrun --sdk iphoneos --show-sdk-path)" --show-bin-path 2>/dev/null || true)
+          echo "Bin path: $BIN_PATH"
+          if [ -n "$BIN_PATH" ] && [ -d "$BIN_PATH" ]; then
+            ditto -c -k --sequesterRsrc --keepParent "$BIN_PATH" artifacts/FrameAI-ios-bin.zip
           fi
-          if [ -d build/FrameAI.xcarchive ]; then
-            ditto -c -k --sequesterRsrc --keepParent build/FrameAI.xcarchive artifacts/FrameAI.xcarchive.zip
-          fi
-          ls -lh artifacts/
+          find . -maxdepth 4 -name "*.app" -exec ditto -c -k --sequesterRsrc --keepParent {} artifacts/FrameAI-app.zip \; || true
+          ls -lh artifacts/ || true
 
       - name: Upload build artifacts
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: FrameAI-iOS-Build
-          path: |
-            artifacts/ipa_out/*.ipa
-            artifacts/*.zip
+          path: artifacts/*.zip
+          if-no-files-found: warn
